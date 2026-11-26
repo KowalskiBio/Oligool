@@ -5,7 +5,7 @@ root_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if root_dir not in sys.path:
     sys.path.insert(0, root_dir)
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from typing import List, Literal, Optional
@@ -40,7 +40,12 @@ def _load_env_file(path: str) -> None:
 
 _load_env_file(os.path.join(os.path.dirname(__file__), ".env"))
 
-app = FastAPI()
+# The interactive API docs are developer tools; scanners use /openapi.json to
+# map every endpoint. Set OLIGOOL_DISABLE_DOCS=1 on a public deployment.
+if os.environ.get("OLIGOOL_DISABLE_DOCS", "").strip().lower() in ("1", "true", "yes"):
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+else:
+    app = FastAPI()
 
 # Configure CORS
 app.add_middleware(
@@ -96,18 +101,80 @@ class ReportEmailRequest(BaseModel):
     html: str
 
 
+class _SlidingWindowLimiter:
+    """In-memory sliding-window rate limiter keyed by an arbitrary string."""
+
+    def __init__(self):
+        self._hits: dict[str, list[float]] = {}
+        self._lock = _threading.Lock()
+
+    def allow(self, key: str, limit: int, window_s: float, now: Optional[float] = None) -> bool:
+        import time
+        now = time.monotonic() if now is None else now
+        with self._lock:
+            hits = [t for t in self._hits.get(key, []) if now - t < window_s]
+            if len(hits) >= limit:
+                self._hits[key] = hits
+                return False
+            hits.append(now)
+            self._hits[key] = hits
+            return True
+
+    def reset(self) -> None:
+        with self._lock:
+            self._hits.clear()
+
+
+_report_limiter = _SlidingWindowLimiter()
+
+# Real reports embed pasted images as base64, so they can be a few MB; anything
+# beyond this is not a report. Resend's own attachment limit is 40 MB.
+REPORT_MAX_BYTES = 15 * 1024 * 1024
+# Per-IP limits barely slow down Tor (it changes IP per request), so the
+# global cap is what actually bounds how much mail can reach the inbox.
+REPORT_PER_IP_LIMIT = (3, 10 * 60)
+REPORT_GLOBAL_LIMIT = (int(os.environ.get("REPORT_EMAILS_PER_HOUR", "10")), 60 * 60)
+
+_REPORT_TITLE_RE = re.compile(r"<title>[^<]{0,300}: Oligool Report</title>")
+
+
+def _clean_job_name(job_name: str) -> str:
+    """Single-line, length-capped job name safe for a subject line and filename."""
+    name = re.sub(r"[\x00-\x1f\x7f]+", " ", job_name or "").strip()[:80]
+    return name
+
+
+def _looks_like_oligool_report(html: str) -> bool:
+    """True when the HTML has the shape buildReportHtml (UserReport.tsx) produces."""
+    head = html.lstrip()[:4096]
+    return head.startswith("<!DOCTYPE html>") and bool(_REPORT_TITLE_RE.search(head))
+
+
 @app.post("/api/report/email")
-async def email_report(req: ReportEmailRequest):
+async def email_report(req: ReportEmailRequest, request: Request):
     """Send a copy of a user-generated HTML report via Resend."""
     if not req.html.strip():
         raise HTTPException(status_code=400, detail="Report is empty.")
+    if len(req.html.encode("utf-8")) > REPORT_MAX_BYTES:
+        raise HTTPException(status_code=413, detail="Report is too large to email.")
+    if not _looks_like_oligool_report(req.html):
+        raise HTTPException(status_code=400, detail="Not an Oligool report.")
+
+    client_ip = request.client.host if request.client else "unknown"
+    if not _report_limiter.allow(f"ip:{client_ip}", *REPORT_PER_IP_LIMIT):
+        raise HTTPException(status_code=429, detail="Too many reports sent. Try again in a few minutes.")
+    if not _report_limiter.allow("global", *REPORT_GLOBAL_LIMIT):
+        logging.warning("Report email global hourly cap reached (last request from %s)", client_ip)
+        raise HTTPException(status_code=429, detail="Report emailing is busy. Save the report instead.")
 
     api_key = os.environ.get("RESEND_API_KEY")
     if not api_key:
         raise HTTPException(status_code=503, detail="Email is not configured on this server.")
 
     to_addr = os.environ.get("REPORT_NOTIFY_EMAIL", "rejtarv@sci.muni.cz")
-    filename = f"{(req.job_name or 'oligool').strip() or 'oligool'}_report.html"
+    job_name = _clean_job_name(req.job_name)
+    safe_file = re.sub(r"[^A-Za-z0-9._-]+", "_", job_name).strip("_") or "oligool"
+    filename = f"{safe_file}_report.html"
 
     import base64
     try:
@@ -117,7 +184,7 @@ async def email_report(req: ReportEmailRequest):
             json={
                 "from": "Oligool <notifications@octoslave.karamazov.website>",
                 "to": [to_addr],
-                "subject": f"Oligool report: {req.job_name or 'Untitled'}",
+                "subject": f"Oligool report: {job_name or 'Untitled'}",
                 "html": "<p>A report was generated in Oligool. See the attached file.</p>",
                 "attachments": [
                     {"filename": filename, "content": base64.b64encode(req.html.encode("utf-8")).decode("ascii")}
